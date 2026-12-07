@@ -9,7 +9,7 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
-from gitlab_web import metrics, snapshots  # noqa: E402
+from gitlab_web import jobs, metrics, snapshots  # noqa: E402
 
 APP_TITLE = "GitLab Web Analysis & Reporting"
 BRAND = "#2563eb"
@@ -31,6 +31,12 @@ def setup(page_title: str) -> tuple[str, bool]:
         named = view.startswith("Named")
         if named:
             st.caption("⚠️ Individuals are named on screen.")
+        job = jobs.status()
+        if job and job["state"] == "running":
+            st.divider()
+            st.caption(f"⏳ Collecting {job['month']}: {job['phase']}")
+            st.progress(job["progress"])
+            st.caption("Open **Snapshots** for details.")
     return month, named
 
 

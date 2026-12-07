@@ -85,12 +85,12 @@ def _join(names, limit=6) -> str:
 
 
 @lru_cache(maxsize=16)
-def _sme_summary(month: str, ident_mtime: float) -> "sme.SmeSummary":
+def _sme_summary(month: str, ident_mtime: float, snap_version: float) -> "sme.SmeSummary":
     return sme.summarize(snapshots.read(month, "sme"), _ident())
 
 
 @lru_cache(maxsize=16)
-def _iam_summary(month: str) -> "iam.IamSummary":
+def _iam_summary(month: str, snap_version: float) -> "iam.IamSummary":
     return iam.summarize(snapshots.read(month, "iam_mrs"), snapshots.read(month, "iam_grants"))
 
 
@@ -100,11 +100,11 @@ def _ident() -> Identities:
 
 def sme_summary(month: str) -> "sme.SmeSummary":
     mt = IDENTITIES_FILE.stat().st_mtime if IDENTITIES_FILE.exists() else 0.0
-    return _sme_summary(month, mt)
+    return _sme_summary(month, mt, snapshots.version(month))
 
 
 def iam_summary(month: str) -> "iam.IamSummary":
-    return _iam_summary(month)
+    return _iam_summary(month, snapshots.version(month))
 
 
 _SME_KPIS = [

@@ -39,6 +39,12 @@ def manifest(month: str, data_dir: Path = DATA_DIR) -> dict:
     return json.loads(f.read_text()) if f.exists() else {"month": month, "datasets": {}}
 
 
+def version(month: str, data_dir: Path = DATA_DIR) -> float:
+    """Changes whenever the snapshot is rewritten, so caches keyed on it never go stale."""
+    f = snapshot_dir(month, data_dir) / "manifest.json"
+    return f.stat().st_mtime if f.exists() else 0.0
+
+
 def has(month: str, dataset: str, data_dir: Path = DATA_DIR) -> bool:
     return (snapshot_dir(month, data_dir) / DATASETS[dataset]).exists()
 

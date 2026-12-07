@@ -34,7 +34,7 @@ def run_collect(a) -> int:
     if a.only in (None, "sme"):
         try:
             print("\n[SME]", flush=True)
-            files["sme"] = collect.sme(snap, a.sme_group, a.sme_since_days, a.sme_top, a.reuse_cache, a.dry_run)
+            files["sme"] = collect.sme(snap, a.sme_group, a.sme_since_days, a.sme_top, not a.sme_no_deep, a.reuse_cache, a.dry_run)
             as_of["sme"] = today
         except Exception as e:  # keep going: IAM can still succeed
             failed.append(f"SME: {e}")
@@ -77,6 +77,8 @@ def main() -> int:
     col.add_argument("--sme-since-days", type=int, default=collect.SME_SINCE_DAYS)
     col.add_argument("--sme-top", type=int, default=collect.SME_TOP,
                      help="contributors listed per project; keep 5 so months stay comparable")
+    col.add_argument("--sme-no-deep", action="store_true",
+                     help="skip per-file topic collection (faster, but topic views stop matching earlier months)")
     col.add_argument("--reuse-cache", action="store_true",
                      help="rebuild the SME CSV from this month's existing cache (no GitLab calls)")
     col.add_argument("--iam-since", help="YYYY-MM-DD, default: start of this year")

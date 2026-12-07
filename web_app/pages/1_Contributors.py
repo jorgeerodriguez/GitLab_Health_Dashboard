@@ -36,6 +36,13 @@ if named:
                        "approvals_per_mr", "comments_per_approval", "commits_per_mr", "last_active_days"]].round(2),
                  hide_index=True, width="stretch")
     st.subheader("Topic leaders")
+    try:
+        from gitlab_web import graph
+        if graph.ensure(month)[2]["stats"].get("deep_topic_share", 1) < 0.5:
+            st.warning("This month's SME data was collected without per-file topics, so these topic leaders are not "
+                       "comparable with months collected with `--deep` (e.g. 2026-11). Re-collect with deep topics to compare.")
+    except Exception:
+        pass
     st.dataframe(sme.topic_leaders(snapshots.read(month, "sme"), load_identities(IDENTITIES_FILE)),
                  hide_index=True, width="stretch")
 else:

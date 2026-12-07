@@ -259,3 +259,13 @@ python launch_web_analysis.py                   # http://localhost:5003
   the HTML exports come in both versions.
 - KPI definitions live in `gitlab_web/metrics.py`; `tests/` checks the SME logic reproduces the
   published 2026-11-15 report (`python -m pytest tests`).
+
+### Knowledge graph
+
+`gitlab_web/graph.py` builds a graph per snapshot (people, projects, topics, Jira tickets, IAM MRs,
+members, roles; edges such as AUTHORED, APPROVED, OWNS, FOR_TICKET, GRANT) from `sme_cache.json` and the IAM
+CSVs, saved as `graph_nodes.parquet` / `graph_edges.parquet` in the snapshot and rebuilt automatically when
+the inputs or `identities.toml` change. Unlike the SME report it is not limited to the top 5 contributors per
+project. The **Knowledge Graph** page answers "if this person leaves", review concentration, Jira tickets that
+span many repos, who reached high-risk roles in several repos, and "how are X and Y connected"; Team view hides
+individuals. Collect SME data with deep topics (the default) so topic views stay comparable between months.

@@ -69,6 +69,8 @@ with st.form("collect_form", border=True):
     if replace:
         st.warning(f"{target} already has {', '.join(replace)}. They are replaced as the run completes. "
                    "Cancelling while projects are still being read leaves the existing data untouched.")
+    deep = st.checkbox("Deep topics (reads file paths per commit/MR; slower)", value=True, disabled=running or only == "iam",
+                       help="Needed for topic leaders and graph topics to match earlier months. November was collected this way.")
     confirm = st.checkbox("Start now (about an hour for SME)" + (" and replace the existing data" if replace else ""),
                           disabled=running)
     go = st.form_submit_button("▶ Start collection", disabled=running, type="primary")
@@ -77,7 +79,7 @@ if go:
         if not confirm:
             st.error("Tick the confirmation box first.")
         else:
-            jobs.start(target, only)
+            jobs.start(target, only, deep=deep)
             st.rerun()
     except (RuntimeError, ValueError) as e:
         st.error(str(e))

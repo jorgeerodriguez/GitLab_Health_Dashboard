@@ -56,13 +56,17 @@ def _read_job() -> dict | None:
     return json.loads(JOB_FILE.read_text()) if JOB_FILE.exists() else None
 
 
-def start(month: str, only: str | None = None, cmd: list[str] | None = None, marker: str = "run_monthly.py") -> dict:
+def command(month: str, only: str | None = None, deep: bool = True) -> list[str]:
+    return [sys.executable, "-u", str(ROOT / "run_monthly.py"), "collect", "--month", month] + (
+        ["--only", only] if only else []) + ([] if deep else ["--sme-no-deep"])
+
+
+def start(month: str, only: str | None = None, deep: bool = True, cmd: list[str] | None = None, marker: str = "run_monthly.py") -> dict:
     if is_running():
         raise RuntimeError("A collection is already running.")
     snapshots.snapshot_dir(month)   # validates the month format
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    cmd = cmd or [sys.executable, "-u", str(ROOT / "run_monthly.py"), "collect", "--month", month] + (
-        ["--only", only] if only else [])
+    cmd = cmd or command(month, only, deep)
     log = open(LOG_FILE, "w")
     proc = subprocess.Popen(cmd, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     log.close()

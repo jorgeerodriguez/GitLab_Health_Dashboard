@@ -45,7 +45,7 @@ def test_progress_then_done():
     assert mid["state"] == "running" and mid["phase"] == "Collecting SME" and 0 < mid["progress"] < 0.9
     end = _wait(lambda s: s["state"] != "running")
     assert end["state"] == "done" and end["progress"] == 1.0 and end["projects_done"] == 8
-    assert not jobs.is_running()
+    _wait(lambda s: not jobs.is_running(), timeout=5)   # the log says "saved" a moment before the process exits
 
 
 def test_cannot_start_twice():
@@ -66,3 +66,9 @@ def test_cancel_and_failure_states():
 def test_invalid_month_rejected():
     with pytest.raises(ValueError):
         jobs.start("12-2030")
+
+
+def test_default_command_is_deep_and_can_opt_out():
+    assert "--sme-no-deep" not in jobs.command("2030-01")
+    assert "--sme-no-deep" in jobs.command("2030-01", deep=False)
+    assert jobs.command("2030-01", only="iam")[-2:] == ["--only", "iam"]

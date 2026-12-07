@@ -13,6 +13,7 @@ from .paths import ROOT
 
 SME_GROUP = "audacy-inc/devops"
 SME_SINCE_DAYS = 365
+SME_DEEP = True      # read file paths per commit/MR: needed for topic leaders; earlier months were collected this way
 SME_TOP = 5   # keep at 5 so months stay comparable; a larger value changes every share and rank
 
 
@@ -23,7 +24,7 @@ def run(cmd: list[str], dry_run: bool) -> None:
 
 
 def sme(snapshot_dir: Path, group: str = SME_GROUP, since_days: int = SME_SINCE_DAYS, top: int = SME_TOP,
-        reuse_cache: bool = False, dry_run: bool = False) -> Path:
+        deep: bool = SME_DEEP, reuse_cache: bool = False, dry_run: bool = False) -> Path:
     """Collect (unless reusing the month's cache) and build sme_report.csv inside the snapshot folder."""
     if not dry_run:
         snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -31,7 +32,7 @@ def sme(snapshot_dir: Path, group: str = SME_GROUP, since_days: int = SME_SINCE_
     script = str(ROOT / "Gitlab_SME_List.py")
     if not reuse_cache:
         run([sys.executable, script, "collect", "--group", group, "--since-days", str(since_days),
-             "--cache", str(cache)], dry_run)
+             "--cache", str(cache)] + (["--deep"] if deep else []), dry_run)
     elif not cache.exists() and not dry_run:
         raise FileNotFoundError(f"--reuse-cache given but {cache} does not exist")
     # Call main() directly: the script's __main__ block tests the GitLab connection first,

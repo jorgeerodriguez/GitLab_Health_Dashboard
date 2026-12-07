@@ -237,3 +237,25 @@ also sweeps every project (see [Runner health](#runner-health)).
   its own full-width section with a **Copy image** button (Clipboard API,
   falls back to a right-click prompt if the browser blocks it), rather than
   a packed grid — see `dashboard.py`.
+
+## GitLab Web Analysis & Reporting (monthly report app)
+
+One local Streamlit app (port 5003) that turns the monthly exports into an executive report plus
+contributor and GCP IAM views, with month-over-month comparison. It reads only from local snapshots,
+so it works offline.
+
+```bash
+python run_monthly.py collect --month 2026-12   # run the SME + IAM collectors, save data/2026-12/
+python launch_web_analysis.py                   # http://localhost:5003
+```
+
+- `run_monthly.py collect --dry-run` shows the commands; `--only sme|iam` runs one collector;
+  `--reuse-cache` rebuilds the SME CSV from the month's existing cache without calling GitLab.
+  `run_monthly.py import ...` loads exports that already exist.
+- Keep `--sme-top 5` (the default) so months stay comparable.
+- `data/` (snapshots and `identities.toml`, which maps usernames/emails to people and lists bots) is
+  git-ignored because it holds names and emails. Unmapped usernames are listed on the Snapshots page.
+- The sidebar switches between a **Named view** (leadership) and a **Team view** (no individuals named);
+  the HTML exports come in both versions.
+- KPI definitions live in `gitlab_web/metrics.py`; `tests/` checks the SME logic reproduces the
+  published 2026-11-15 report (`python -m pytest tests`).

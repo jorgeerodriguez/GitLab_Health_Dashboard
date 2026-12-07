@@ -57,7 +57,9 @@ def import_files(month: str, files: dict[str, Path], as_of: dict[str, str] | Non
     for name, src in files.items():
         if name not in DATASETS:
             raise ValueError(f"unknown dataset {name!r}; expected one of {sorted(DATASETS)}")
-        shutil.copyfile(src, d / DATASETS[name])
+        dst = d / DATASETS[name]
+        if Path(src).resolve() != dst.resolve():   # collectors may already write into the snapshot
+            shutil.copyfile(src, dst)
         man["datasets"][name] = {
             "file": DATASETS[name], "source": Path(src).name,
             "as_of": (as_of or {}).get(name, ""),

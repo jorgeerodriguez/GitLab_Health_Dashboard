@@ -13,12 +13,11 @@ if not (snapshots.has(month, "iam_mrs") or (snapshots.snapshot_dir(month) / "sme
 
 
 @st.cache_data(show_spinner="Building graph…")
-def load(month: str, version: float):
+def load(month: str, key: tuple):
     return graph.ensure(month)
 
 
-nodes, edges, meta = load(month, graph._stamp(month)["snapshot_version"] + graph._stamp(month)["cache_mtime"]
-                          + graph._stamp(month)["identities_mtime"])
+nodes, edges, meta = load(month, graph.cache_key(month))
 stats = meta["stats"]
 st.caption(f"{meta['nodes']:,} nodes · {meta['edges']:,} edges · built {meta['built_at'][:16].replace('T', ' ')} from this snapshot, "
            "locally. People are connected across the SME and IAM worlds by their GitLab identity. "
@@ -154,7 +153,7 @@ with tabs[6]:
         st.info("No earlier snapshot to compare with.")
     else:
         prev = st.selectbox("Compare with", months[::-1])
-        a = load(prev, graph._stamp(prev)["snapshot_version"] + graph._stamp(prev)["cache_mtime"] + graph._stamp(prev)["identities_mtime"])
+        a = load(prev, graph.cache_key(prev))
         cmp_ = q.compare((a[0], a[1]), (nodes, edges))
         st.dataframe(cmp_.rename(columns={"before": prev, "after": month}), hide_index=True, width="stretch")
         st.caption("Counts depend on collection settings: if one month was collected without per-file topics, topic nodes and "

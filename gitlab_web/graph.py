@@ -162,6 +162,11 @@ def _stamp(month: str, data_dir=DATA_DIR) -> dict:
             "identities_mtime": IDENTITIES_FILE.stat().st_mtime if IDENTITIES_FILE.exists() else 0.0}
 
 
+def cache_key(month: str, data_dir=DATA_DIR) -> tuple:
+    """Changes whenever the graph's inputs change; use it to key UI caches."""
+    return tuple(_stamp(month, data_dir).values())
+
+
 def ensure(month: str, data_dir=DATA_DIR, force: bool = False) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Load the month's graph, rebuilding it first if it is missing or the inputs changed."""
     d = snapshots.snapshot_dir(month, data_dir)

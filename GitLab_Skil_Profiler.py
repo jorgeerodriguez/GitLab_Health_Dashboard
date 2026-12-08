@@ -39,7 +39,7 @@ except ImportError:
 from dotenv import load_dotenv
 import gitlab
 from gitlab.exceptions import GitlabError
-from gitlab_pulse.client import DEFAULT_GROUP, get_group, list_group_projects, get_gitlab_client, test_connection
+from gitlab_pulse.client import DEFAULT_GROUP, SharedGitLabSession, get_group, list_group_projects, get_gitlab_client, test_connection
 
 load_dotenv()
 
@@ -47,18 +47,13 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
- 
-GITLAB_URL = "https://gitlab.com"          # or your self-hosted instance
-GITLAB_TOKEN = "YOUR_PERSONAL_ACCESS_TOKEN"  # needs api + read_repository scopes
-GROUP_ID = None            # e.g. 123456 -> pulls all projects under a group
-PROJECT_IDS = []           # or explicit project IDs, e.g. [111, 222]
+
+GITLAB_URL = os.getenv("GITLAB_URL", "https://gitlab.com")
+GITLAB_TOKEN = os.getenv("GITLAB_TOKEN")
+GROUP_ID = os.getenv("GITLAB_SKILL_GROUP", "audacy-inc/devops/")
+PROJECT_IDS = []
 SINCE_DAYS = 365           # how far back to look
 HALF_LIFE_DAYS = 90        # recency decay half-life for weighting activity
-
-GITLAB_URL = os.getenv("GITLAB_URL")
-GITLAB_TOKEN = os.getenv("GITLAB_TOKEN")
-GROUP_ID = "audacy-inc/devops/"
-PROJECT_IDS =[]
 
 # Map topics -> regex patterns matched against file paths (case-insensitive).
 # Extend this to match your actual repo layout / tech stack.
@@ -92,77 +87,55 @@ WEIGHTS = {
 # ---------------------------------------------------------------------------
  
 class GitLabClient:
+    """Pooled, retry-aware REST client backed by SharedGitLabSession."""
+
     def __init__(self, base_url, token):
-        self.base_url = base_url.rstrip("/") + "/api/v4"
-        self.headers = {"PRIVATE-TOKEN": token}
- 
-    def _get(self, endpoint, params=None):
-        resp = requests.get(f"{self.base_url}{endpoint}", headers=self.headers, params=params)
-        resp.raise_for_status()
-        return resp
- 
+        self._shared = SharedGitLabSession(url=base_url, token=token)
+
     def _paginate(self, endpoint, params=None):
-        params = dict(params or {})
-        params["per_page"] = 100
-        page = 1
-        out = []
-        while True:
-            params["page"] = page
-            try:
-                resp = self._get(endpoint, params)
-            except requests.HTTPError as exc:
-                status = exc.response.status_code if exc.response is not None else None
-                if status in (404, 403):
-                    # Empty repository or a disabled feature (repo/issues/MRs) on
-                    # this particular project -- skip it, don't abort the whole run.
-                    print(f"  Skipping {endpoint}: HTTP {status}")
-                    break
-                raise
-            data = resp.json()
-            if not data:
-                break
-            out.extend(data)
-            next_page = resp.headers.get("x-next-page")
-            if not next_page:
-                break
-            page = int(next_page)
-            time.sleep(0.05)  # gentle on rate limits
-        return out
- 
+        try:
+            return list(self._shared.paginate(endpoint, params=params))
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status in (404, 403):
+                print(f"  Skipping {endpoint}: HTTP {status}")
+                return []
+            raise
+
     def get_group_projects(self, group_id):
         encoded_group_id = quote(str(group_id).strip("/"), safe="")
         return self._paginate(f"/groups/{encoded_group_id}/projects", {"include_subgroups": "true", "archived": "false"})
- 
+
     def get_commits(self, project_id, since_iso):
         return self._paginate(
             f"/projects/{project_id}/repository/commits",
             {"with_stats": "true", "since": since_iso},
         )
- 
+
     def get_commit_diff(self, project_id, sha):
         try:
-            return self._get(f"/projects/{project_id}/repository/commits/{sha}/diff").json()
+            return self._shared.get_json(f"/projects/{project_id}/repository/commits/{sha}/diff") or []
         except requests.HTTPError:
             return []
- 
+
     def get_merge_requests(self, project_id, since_iso):
         return self._paginate(
             f"/projects/{project_id}/merge_requests",
             {"state": "merged", "updated_after": since_iso},
         )
- 
+
     def get_mr_approvals(self, project_id, mr_iid):
         try:
-            return self._get(f"/projects/{project_id}/merge_requests/{mr_iid}/approvals").json()
+            return self._shared.get_json(f"/projects/{project_id}/merge_requests/{mr_iid}/approvals") or {}
         except requests.HTTPError:
             return {}
- 
+
     def get_mr_changes(self, project_id, mr_iid):
         try:
-            return self._get(f"/projects/{project_id}/merge_requests/{mr_iid}/changes").json()
+            return self._shared.get_json(f"/projects/{project_id}/merge_requests/{mr_iid}/changes") or {}
         except requests.HTTPError:
             return {}
- 
+
     def get_issues(self, project_id, since_iso):
         return self._paginate(
             f"/projects/{project_id}/issues",

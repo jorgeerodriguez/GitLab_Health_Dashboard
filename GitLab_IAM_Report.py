@@ -28,10 +28,13 @@ import json
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
+import hcl2
 import pandas as pd
+import yaml
 from dotenv import load_dotenv
 
 from gitlab_pulse.iam_dashboard import build_iam_dashboard_html
@@ -188,6 +191,149 @@ def is_iam_file(change: dict) -> bool:
     return bool(IAM_PATH_RE.search(path) or IAM_LINE_RE.search(changed))
 
 
+def _resolve_local_refs(val: str, locals_map: dict[str, str]) -> str:
+    def _sub(m: re.Match) -> str:
+        return locals_map.get(m.group(1), m.group(0))
+    return re.sub(r"\$\{\s*local\.([\w-]+)\s*\}", _sub, val)
+
+
+def _walk_iam_structure(node, locals_map: dict[str, str], out: set[tuple[str, str]], cur_role: str | None = None, cur_member: str | None = None) -> None:
+    """Recursively extract (role, member) pairs from parsed HCL2 or YAML AST structures."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "mock_outputs":
+                continue
+            k_str = _resolve_local_refs(str(k), locals_map)
+            role_match = ROLE_RE.search(k_str)
+            mem_match = MEMBER_RE.search(k_str)
+            next_role = role_match.group(1) if role_match else cur_role
+            next_mem = mem_match.group(1) if mem_match else cur_member
+
+            # Explicit {role: ..., members: [...]} or {role: ..., member: ...} dict
+            if "role" in node and ("members" in node or "member" in node):
+                r_raw = node.get("role")
+                r_val = _resolve_local_refs(str(r_raw[0] if isinstance(r_raw, list) and r_raw else r_raw), locals_map)
+                rm = ROLE_RE.search(r_val)
+                r_clean = rm.group(1) if rm else None
+                m_raw = node.get("members") if "members" in node else [node.get("member")]
+                if r_clean and isinstance(m_raw, list):
+                    for item in m_raw:
+                        if isinstance(item, list):
+                            for sub in item:
+                                s_str = _resolve_local_refs(str(sub), locals_map)
+                                mm = MEMBER_RE.search(s_str)
+                                if mm:
+                                    out.add((r_clean, mm.group(1)))
+                        else:
+                            s_str = _resolve_local_refs(str(item), locals_map)
+                            mm = MEMBER_RE.search(s_str)
+                            if mm:
+                                out.add((r_clean, mm.group(1)))
+            _walk_iam_structure(v, locals_map, out, next_role, next_mem)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_iam_structure(item, locals_map, out, cur_role, cur_member)
+    elif isinstance(node, str):
+        s = _resolve_local_refs(node, locals_map)
+        rm = ROLE_RE.search(s)
+        mm = MEMBER_RE.search(s)
+        if not mm:
+            sa = SA_EMAIL_RE.search(s)
+            if sa:
+                mm_str = f"serviceAccount:{sa.group(1)}"
+            else:
+                dep = DEP_REF_RE.search(s)
+                mm_str = f"dependency.{dep.group(1)}.{dep.group(2)}" if dep and cur_role else None
+        else:
+            mm_str = mm.group(1)
+
+        if cur_role and mm_str:
+            out.add((cur_role, mm_str))
+        elif cur_member and rm:
+            out.add((rm.group(1), cur_member))
+
+
+def extract_iam_bindings_from_text(text: str, file_path: str = "") -> set[tuple[str, str]]:
+    """Extract normalized (role, member) bindings from a complete HCL/TF/YAML file."""
+    if not text or not text.strip():
+        return set()
+    out: set[tuple[str, str]] = set()
+    locals_map: dict[str, str] = {}
+
+    if file_path.endswith((".yaml", ".yml")):
+        try:
+            for doc in yaml.safe_load_all(text):
+                if doc:
+                    _walk_iam_structure(doc, locals_map, out)
+            if out:
+                return out
+        except Exception:
+            pass
+
+    if file_path.endswith((".hcl", ".tf", ".tfvars")) or not file_path:
+        try:
+            parsed = hcl2.loads(text)
+            for loc_block in parsed.get("locals", []):
+                if isinstance(loc_block, dict):
+                    for lk, lv in loc_block.items():
+                        if isinstance(lv, str):
+                            locals_map[lk] = lv
+            _walk_iam_structure(parsed, locals_map, out)
+            if out:
+                return out
+        except Exception:
+            pass
+
+    # Fallback full-file structural scan (never truncated by 3-line diff context)
+    synthetic_diff = "\n".join(f"+{line}" for line in text.splitlines())
+    for ev in parse_iam_diff(synthetic_diff):
+        if ev["role"] != "(outside diff context)" and ev["member"] != "(not in diff)":
+            out.add((ev["role"], ev["member"]))
+    return out
+
+
+def _fetch_raw_blob(gl, project_id: int, file_path: str, ref: str | None) -> str:
+    if not file_path or not ref:
+        return ""
+    encoded = quote(file_path, safe="")
+    try:
+        resp = _call_with_retries(gl.http_get, f"/projects/{project_id}/repository/files/{encoded}/raw", query_data={"ref": ref}, raw=True)
+        return resp.content.decode("utf-8", errors="replace") if hasattr(resp, "content") else str(resp)
+    except Exception:
+        return ""
+
+
+def _resolve_change_events(gl, project_id: int, mr, change: dict, cache: dict) -> list[dict]:
+    """Parse one IAM file change, falling back to full base/head file AST diffing when context is missing."""
+    events = parse_iam_diff(change.get("diff", ""))
+    needs_blob = change.get("too_large") or any(
+        e["role"] == "(outside diff context)" or e["member"] == "(not in diff)"
+        for e in events
+    )
+    diff_refs = getattr(mr, "diff_refs", None) or {}
+    base_sha = diff_refs.get("base_sha") if isinstance(diff_refs, dict) else getattr(diff_refs, "base_sha", None)
+    head_sha = diff_refs.get("head_sha") if isinstance(diff_refs, dict) else getattr(diff_refs, "head_sha", None)
+    path = change.get("path") or ""
+
+    if needs_blob and base_sha and head_sha and path:
+        bkey = f"blob_ast:{project_id}:{base_sha[:12]}:{head_sha[:12]}:{path}"
+        if bkey in cache:
+            return cache[bkey]
+        base_txt = _fetch_raw_blob(gl, project_id, path, base_sha)
+        head_txt = _fetch_raw_blob(gl, project_id, path, head_sha)
+        if base_txt or head_txt:
+            base_set = extract_iam_bindings_from_text(base_txt, path)
+            head_set = extract_iam_bindings_from_text(head_txt, path)
+            resolved = (
+                [{"action": "added", "role": r, "member": m} for r, m in sorted(head_set - base_set)]
+                + [{"action": "removed", "role": r, "member": m} for r, m in sorted(base_set - head_set)]
+            )
+            if resolved:
+                cache[bkey] = resolved
+                return resolved
+    return events
+
+
 # ---------------------------------------------------------------------------
 # Collection
 # ---------------------------------------------------------------------------
@@ -269,7 +415,7 @@ def collect(gl, group_paths: list[str], since: str, refresh: bool) -> tuple[pd.D
         jira = JIRA_RE.findall(f"{mr.title} {mr.source_branch}".upper())
         created = pd.Timestamp(mr.created_at)
         merged = pd.Timestamp(mr.merged_at) if mr.merged_at else None
-        events = [dict(e, file=c["path"]) for c in changes for e in parse_iam_diff(c["diff"])]
+        events = [dict(e, file=c["path"]) for c in changes for e in _resolve_change_events(gl, p.id, mr, c, cache)]
 
         mr_rows.append({
             "repo": repo.split("/")[-1],
@@ -311,6 +457,8 @@ def collect(gl, group_paths: list[str], since: str, refresh: bool) -> tuple[pd.D
                 "url": mr.web_url,
             })
 
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_FILE.write_text(json.dumps(cache))
     return pd.DataFrame(mr_rows), pd.DataFrame(grant_rows)
 
 
@@ -356,9 +504,12 @@ def print_summary(mrs: pd.DataFrame, grants: pd.DataFrame) -> None:
 
 
 def main(argv=None):
+    default_since = (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%d")
     parser = argparse.ArgumentParser(description="Report GCP IAM changes made through GitLab merge requests.")
     parser.add_argument("--groups", default=",".join(DEFAULT_GROUPS), help="comma-separated group paths")
-    parser.add_argument("--since", default=f"{datetime.now(timezone.utc).year}-01-01", help="YYYY-MM-DD, MR creation date")
+    parser.add_argument("--since", default=default_since, help="YYYY-MM-DD, MR creation date (default: rolling 365d)")
+    parser.add_argument("--out-mrs", type=Path, help="explicit output path for iam_mrs CSV")
+    parser.add_argument("--out-grants", type=Path, help="explicit output path for iam_grants CSV")
     parser.add_argument("--refresh-cache", action="store_true", help="re-read diffs instead of using the cache")
     parser.add_argument("--dashboard-only", action="store_true",
                         help="skip GitLab; rebuild the HTML dashboard from the latest CSVs in reports/iam/")
@@ -383,9 +534,12 @@ def main(argv=None):
     since = f"{args.since}T00:00:00Z"
     mrs, grants = collect(gl, [g for g in args.groups.split(",") if g], since, args.refresh_cache)
 
-    stamp = datetime.now().strftime("%Y-%m-%d")
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    mrs_path, grants_path = OUT_DIR / f"iam_mrs_{stamp}.csv", OUT_DIR / f"iam_grants_{stamp}.csv"
+    mrs_path = args.out_mrs or (OUT_DIR / f"iam_mrs_{stamp}.csv")
+    grants_path = args.out_grants or (OUT_DIR / f"iam_grants_{stamp}.csv")
+    mrs_path.parent.mkdir(parents=True, exist_ok=True)
+    grants_path.parent.mkdir(parents=True, exist_ok=True)
     for df in (mrs, grants):
         for col in ("created_at", "merged_at"):
             if col in df:

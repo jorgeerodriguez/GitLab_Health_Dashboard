@@ -1,69 +1,98 @@
-"""Executive report: the one page to read (and export) each month."""
+"""Unified Streamlit entrypoint (`st.navigation`) for GitLab Health & Engineering Intelligence."""
 
-import common  # noqa: F401  (sets the import path)
-import streamlit as st
+from __future__ import annotations
 
-from common import kpi_tile
-from gitlab_web import metrics, report_html
+import importlib
+from pathlib import Path
+import sys
 
-month, named = common.setup("Executive Report")
-rep = metrics.build(month)
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-st.title(f"Executive Report · {month}")
-src = " · ".join(f"{k.replace('_mrs', '').upper()} as of {v or '?'}" for k, v in rep.sources.items())
-st.caption(f"{src}   |   {'Named view' if named else 'Team view'}")
+# Self-heal stale in-memory modules when hot-reloading an already-running Streamlit server
+_EXPECTED_VERSION = "2.0.0"
+_loaded_gw = sys.modules.get("gitlab_web")
+_loaded_paths = sys.modules.get("gitlab_web.paths")
+if (
+    (_loaded_gw is not None and getattr(_loaded_gw, "__portal_version__", None) != _EXPECTED_VERSION)
+    or (_loaded_paths is not None and not hasattr(_loaded_paths, "SA_FINDINGS_CSV"))
+):
+    importlib.invalidate_caches()
+    for _mod_name in list(sys.modules):
+        if _mod_name == "common" or _mod_name.startswith(("gitlab_web", "gitlab_pulse", "web_app")):
+            sys.modules.pop(_mod_name, None)
 
-if not rep.kpis:
-    st.info("This snapshot has no data yet.")
-    st.stop()
+import streamlit as st  # noqa: E402
 
-for area, label in (("SME", "Contributors & ownership"), ("IAM", "GCP IAM changes")):
-    ks = [k for k in rep.kpis if k.area == area]
-    if not ks:
-        if area == "SME":
-            st.info(f"No contributor (SME) data in {month}. Run the SME export and import it with run_monthly.py.")
-        continue
-    st.subheader(label)
-    cols = st.columns(len(ks))
-    for c, k in zip(cols, ks):
-        kpi_tile(c, k)
+import gitlab_web  # noqa: E402,F401
+from web_app import common  # noqa: E402
+from web_app.views import (  # noqa: E402
+    cicd_pulse,
+    contributors_skills,
+    executive_summary,
+    gcp_iam,
+    knowledge_graph,
+    service_accounts,
+    snapshots_admin,
+)
 
-st.subheader("What changed")
-changes = metrics.what_changed(rep)
-if changes:
-    for line in changes:
-        st.markdown(f"- {line}")
-else:
-    st.caption("No earlier snapshot to compare with yet; changes appear once another month is added.")
-used = {d: p for d, p in rep.previous.items() if p}
-if used:
-    st.caption("Compared with: " + ", ".join(f"{d.replace('_mrs', '').upper()} → {p}" for d, p in used.items()))
+st.set_page_config(
+    page_title=common.APP_TITLE,
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-st.subheader("Findings")
-icon = {"high": "🔴", "medium": "🟠", "info": "🔵"}
-for f in rep.findings:
-    with st.container(border=True):
-        st.markdown(f"**{icon[f.severity]} {f.title}** · {f.area}")
-        st.write(f.text(named))
+ctx = common.render_sidebar()
 
-st.subheader("Recommended actions")
-for f in rep.findings:
-    if f.severity != "info" and f.action(named):
-        st.markdown(f"- {f.action(named)}")
 
-st.divider()
-st.markdown("**Export** (open the HTML and use the browser's *Print → Save as PDF* for a PDF)")
-c1, c2 = st.columns(2)
-c1.download_button("⬇ Team version (no names)", report_html.render(rep, False),
-                   file_name=f"gitlab_executive_report_{month}_team.html", mime="text/html")
-c2.download_button("⬇ Named version (leadership)", report_html.render(rep, True),
-                   file_name=f"gitlab_executive_report_{month}_named.html", mime="text/html")
+def _page_exec() -> None:
+    executive_summary.render(ctx)
 
-with st.expander("How to read these numbers"):
-    st.markdown(
-        "- Contributor totals are **minimums**: the export lists only the top 5 contributors per project.\n"
-        "- Accounts of one person are merged (see `data/identities.toml`); bots and outside accounts are excluded from people rankings.\n"
-        "- Changes use rolling activity windows, so read them as direction, not exact counts.\n"
-        "- **Single-owner projects** merges a person's accounts. The 2026-11-15 PDF reported 24 because it did not merge one "
-        "person's second email on six gitops projects; the same data gives 30 with full merging.\n"
-        "- Hover a KPI's ⓘ for its definition.")
+
+def _page_cicd() -> None:
+    cicd_pulse.render(ctx)
+
+
+def _page_sme() -> None:
+    contributors_skills.render(ctx)
+
+
+def _page_iam() -> None:
+    gcp_iam.render(ctx)
+
+
+def _page_sa() -> None:
+    service_accounts.render(ctx)
+
+
+def _page_graph() -> None:
+    knowledge_graph.render(ctx)
+
+
+def _page_admin() -> None:
+    snapshots_admin.render(ctx)
+
+
+nav = st.navigation(
+    {
+        "Overview": [
+            st.Page(_page_exec, title="Executive Summary", icon=":material/dashboard:", url_path="executive", default=True),
+        ],
+        "Engineering & Delivery": [
+            st.Page(_page_cicd, title="CI/CD & Repo Hygiene", icon=":material/vital_signs:", url_path="cicd-pulse"),
+            st.Page(_page_sme, title="Contributors & Skills", icon=":material/groups:", url_path="contributors"),
+        ],
+        "Security & Governance": [
+            st.Page(_page_iam, title="GCP IAM Changes", icon=":material/shield_lock:", url_path="gcp-iam"),
+            st.Page(_page_sa, title="Service Accounts & Keys", icon=":material/key:", url_path="service-accounts"),
+        ],
+        "Intelligence & Ops": [
+            st.Page(_page_graph, title="Knowledge Graph", icon=":material/hub:", url_path="knowledge-graph"),
+            st.Page(_page_admin, title="Snapshots & Admin", icon=":material/database:", url_path="snapshots"),
+        ],
+    }
+)
+
+nav.run()

@@ -1,10 +1,4 @@
-"""Repo hygiene: stale branches and protected-branch policy drift.
-
-GitLab has no built-in "policy compliance" concept, so drift is modeled
-here as a comparison against a configurable policy for the *default*
-branch — edit BRANCH_PROTECTION_POLICY below to match your org's actual
-branch-protection standard.
-"""
+"""Repo hygiene: stale branches, protected-branch policy drift, and MR approval rules."""
 
 import pandas as pd
 
@@ -20,17 +14,19 @@ BRANCH_PROTECTION_POLICY = {
 
 
 def fetch_branch_metrics(project, now, stale_days: int = STALE_BRANCH_DAYS) -> tuple[list[dict], dict]:
-    """Return (branch_rows, protection_row) for a project.
-
-    branch_rows covers every non-default branch (staleness by last commit).
-    protection_row compares the default branch's protection settings
-    against BRANCH_PROTECTION_POLICY.
-    """
+    """Return (branch_rows, protection_row) for a project."""
     try:
         branches = _call_with_retries(project.branches.list, get_all=True)
     except RETRYABLE_EXCEPTIONS:
-        return [], {"default_branch": None, "is_protected": None, "allow_force_push": None,
-                     "code_owner_approval_required": None, "violations": "branches unavailable"}
+        return [], {
+            "default_branch": None,
+            "is_protected": None,
+            "allow_force_push": None,
+            "code_owner_approval_required": None,
+            "approvals_before_merge": None,
+            "prevent_author_approval": None,
+            "violations": "branches unavailable",
+        }
 
     default_branch_name = next((b.name for b in branches if getattr(b, "default", False)), None)
 
@@ -58,20 +54,47 @@ def fetch_branch_metrics(project, now, stale_days: int = STALE_BRANCH_DAYS) -> t
 
 def _protection_row(project, default_branch_name: str | None) -> dict:
     if default_branch_name is None:
-        return {"default_branch": None, "is_protected": None, "allow_force_push": None,
-                "code_owner_approval_required": None, "violations": "no default branch found"}
+        return {
+            "default_branch": None,
+            "is_protected": None,
+            "allow_force_push": None,
+            "code_owner_approval_required": None,
+            "approvals_before_merge": None,
+            "prevent_author_approval": None,
+            "violations": "no default branch found",
+        }
 
     try:
         protected = _call_with_retries(project.protectedbranches.list, get_all=True)
     except RETRYABLE_EXCEPTIONS:
-        return {"default_branch": default_branch_name, "is_protected": None, "allow_force_push": None,
-                "code_owner_approval_required": None, "violations": "protected-branch rules unavailable"}
+        return {
+            "default_branch": default_branch_name,
+            "is_protected": None,
+            "allow_force_push": None,
+            "code_owner_approval_required": None,
+            "approvals_before_merge": None,
+            "prevent_author_approval": None,
+            "violations": "protected-branch rules unavailable",
+        }
 
     rule = next((p for p in protected if p.name == default_branch_name), None)
 
     is_protected = rule is not None
     allow_force_push = getattr(rule, "allow_force_push", None) if rule else None
     code_owner_approval_required = getattr(rule, "code_owner_approval_required", None) if rule else None
+
+    # Optional MR approval settings check (available on Premium/Ultimate)
+    approvals_before_merge = None
+    prevent_author_approval = None
+    try:
+        appr_cfg = _call_with_retries(project.approvals.get)
+        approvals_before_merge = getattr(appr_cfg, "approvals_before_merge", None)
+        # GitLab names author self-approval inverse of merge_requests_author_approval
+        author_allowed = getattr(appr_cfg, "merge_requests_author_approval", None)
+        if author_allowed is not None:
+            prevent_author_approval = not bool(author_allowed)
+    except RETRYABLE_EXCEPTIONS:
+        pass
 
     actual = {
         "is_protected": is_protected,
@@ -82,11 +105,17 @@ def _protection_row(project, default_branch_name: str | None) -> dict:
         rule_name for rule_name, expected in BRANCH_PROTECTION_POLICY.items()
         if actual[rule_name] != expected
     ]
+    if approvals_before_merge is not None and int(approvals_before_merge) < 1:
+        violations.append("approvals_before_merge<1")
+    if prevent_author_approval is False:
+        violations.append("author_self_approval_allowed")
 
     return {
         "default_branch": default_branch_name,
         "is_protected": is_protected,
         "allow_force_push": allow_force_push,
         "code_owner_approval_required": code_owner_approval_required,
+        "approvals_before_merge": approvals_before_merge,
+        "prevent_author_approval": prevent_author_approval,
         "violations": ", ".join(violations) if violations else None,
     }

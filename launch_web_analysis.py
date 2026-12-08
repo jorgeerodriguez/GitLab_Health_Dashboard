@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Start GitLab Web Analysis & Reporting on http://localhost:5003 (local only, no telemetry).
+"""Start GitLab Health & Engineering Intelligence on http://localhost:5003 (local only, no telemetry).
 
     python launch_web_analysis.py            # starts the server and opens your browser
     python launch_web_analysis.py --no-open  # server only
 """
 
+from __future__ import annotations
+
+import socket
 import subprocess
 import sys
 import time
@@ -14,6 +17,12 @@ import webbrowser
 from gitlab_web.paths import PORT, ROOT
 
 URL = f"http://localhost:{PORT}"
+
+
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
 def _wait_until_up(timeout: float = 30.0) -> bool:
@@ -28,6 +37,16 @@ def _wait_until_up(timeout: float = 30.0) -> bool:
 
 
 def main() -> int:
+    if _port_in_use(PORT):
+        print(
+            f"\nAn instance is already listening on {URL}.\n"
+            "Refresh your browser tab (stale Python modules auto-reload), or stop the old server "
+            "first if you want a fresh process.\n"
+        )
+        if "--no-open" not in sys.argv:
+            webbrowser.open(URL)
+        return 0
+
     # headless = no first-run email prompt and no auto-open; we open the browser ourselves.
     cmd = [
         sys.executable, "-m", "streamlit", "run", str(ROOT / "web_app" / "Executive_Report.py"),
@@ -37,7 +56,7 @@ def main() -> int:
     proc = subprocess.Popen(cmd, cwd=str(ROOT))
     try:
         if _wait_until_up():
-            print(f"\nGitLab Web Analysis & Reporting: {URL}\n")
+            print(f"\nGitLab Health & Engineering Intelligence: {URL}\n")
             if "--no-open" not in sys.argv:
                 webbrowser.open(URL)
         return proc.wait()

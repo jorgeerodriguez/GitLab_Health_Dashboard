@@ -1,0 +1,18 @@
+# Copy to `data/identities.toml` (git-ignored) and map GitLab usernames / commit emails
+# to canonical people. You can also manage this file interactively in the Streamlit app
+# under Snapshots & Admin -> Identity resolution.
+
+[bots]
+usernames = [
+  "renovate-bot",
+  "gitlab-ci-token",
+]
+
+[outside]
+usernames = [
+  "vendor-contractor",
+]
+
+[people]
+"Alex Rivera" = ["alex.rivera", "alex.rivera@example.com", "arivera"]
+"Priya Nair" = ["priya.nair", "pnair@example.com"]

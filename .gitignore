@@ -2,18 +2,17 @@
 .env
 __pycache__/
 *.pyc
-reports/
 *.DS_Store
-./gitlab_pulse/__pycache__/
-/gitlab_pulse/__pycache__/
-__pycache__/*.*
+
+# Generated reports & inventories (contain org/project metadata)
+reports/
+sa_inventory/
 *.csv
 *.log
 *.xlsx
 *.json
-/gitlab_pulse/__pycache__/
-
 *.pdf
 
-# GitLab Web Analysis & Reporting: monthly snapshots and identity map (names + emails)
-data/
+# Monthly snapshots & real identity map (names + emails) — keep only example template
+data/*
+!data/identities.example.toml

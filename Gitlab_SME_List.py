@@ -61,10 +61,19 @@ from pathlib import Path
 from typing import Iterable, Iterator
 from urllib.parse import quote
  
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 from dotenv import load_dotenv
 import gitlab
 from gitlab.exceptions import GitlabError
-from gitlab_pulse.client import DEFAULT_GROUP, get_group, list_group_projects, get_gitlab_client, test_connection
+from gitlab_pulse.client import (
+    DEFAULT_GROUP,
+    SharedGitLabSession,
+    get_gitlab_client,
+    get_group,
+    list_group_projects,
+    test_connection,
+)
 
 load_dotenv()
 
@@ -84,7 +93,8 @@ DEFAULT_WEIGHTS = {
     "mr_review": 3.0,       # approved someone else's MR
     "mr_comment": 0.5,      # review comment on someone else's MR (capped per MR)
     "issue_closed": 2.0,    # assignee on a closed issue
-    "codeowner": 10.0,      # listed in CODEOWNERS (no decay)
+    "codeowner": 10.0,      # listed in CODEOWNERS (once per project, no decay)
+    "codeowner_group": 0.0, # group ownership recorded for graph visibility
 }
  
 BOT_PATTERNS = re.compile(
@@ -133,61 +143,25 @@ class Contribution:
 # --------------------------------------------------------------------------- #
  
 class GitLabClient:
+    """Thin wrapper over SharedGitLabSession supporting pooled REST v4 + GraphQL."""
+
     def __init__(self, url: str, token: str, verify: bool | str = True, timeout: int = 30):
-        if requests is None:
-            sys.exit("The 'requests' package is required: pip install requests")
-        self.base = url.rstrip("/") + "/api/v4"
-        self.s = requests.Session()
-        self.s.headers.update({"PRIVATE-TOKEN": token, "User-Agent": "gitlab-sme-finder"})
-        self.s.verify = verify
+        self._shared = SharedGitLabSession(url=url, token=token, verify=verify, timeout=timeout, pool_maxsize=24)
+        self.base = self._shared.base_v4
+        self.s = self._shared.session
         self.timeout = timeout
- 
-    def _request(self, path: str, params: dict | None = None, raw: bool = False):
-        url = path if path.startswith("http") else f"{self.base}{path}"
-        for attempt in range(6):
-            r = self.s.get(url, params=params, timeout=self.timeout)
-            if r.status_code == 429 or r.status_code >= 500:
-                wait = int(r.headers.get("Retry-After", 2 ** attempt))
-                time.sleep(min(wait, 60))
-                continue
-            if r.status_code == 404:
-                return None
-            r.raise_for_status()
-            return r
-        r.raise_for_status()
- 
+
     def get(self, path: str, params: dict | None = None):
-        r = self._request(path, params)
-        return None if r is None else r.json()
- 
+        return self._shared.get_json(path, params=params)
+
     def get_raw(self, path: str, params: dict | None = None) -> str | None:
-        r = self._request(path, params)
-        return None if r is None else r.text
- 
+        return self._shared.get_text(path, params=params)
+
     def paginate(self, path: str, params: dict | None = None, limit: int | None = None) -> Iterator[dict]:
-        params = dict(params or {})
-        params.setdefault("per_page", 100)
-        params["pagination"] = "keyset" if params.get("order_by") == "id" else None
-        params = {k: v for k, v in params.items() if v is not None}
-        url, count = path, 0
-        while url:
-            r = self._request(url, params)
-            if r is None:
-                return
-            for item in r.json():
-                yield item
-                count += 1
-                if limit and count >= limit:
-                    return
-            nxt = r.links.get("next", {}).get("url")
-            if nxt:
-                url, params = nxt, None
-            else:
-                page = r.headers.get("X-Next-Page")
-                if page:
-                    params = dict(params or {}, page=page)
-                else:
-                    url = None
+        return self._shared.paginate(path, params=params, limit=limit)
+
+    def graphql(self, query: str, variables: dict | None = None) -> dict:
+        return self._shared.graphql(query, variables=variables)
  
  
 # --------------------------------------------------------------------------- #
@@ -219,6 +193,7 @@ class IdentityResolver:
     {"jorge": ["jorge@corp.com", "Jorge Rodriguez", "jrodriguez@users.noreply.gitlab.com"]}"""
  
     def __init__(self, alias_file: str | None = None):
+        self._lock = threading.Lock()
         self.alias: dict[str, str] = {}
         self.names: dict[str, str] = {}
         if alias_file and Path(alias_file).exists():
@@ -227,16 +202,18 @@ class IdentityResolver:
                     self.alias[k.strip().lower()] = canonical
  
     def learn(self, username: str, name: str | None = None, email: str | None = None):
-        for k in (username, name, email):
-            if k:
-                self.alias.setdefault(k.strip().lower(), username)
-        if name:
-            self.names[username] = name
+        with self._lock:
+            for k in (username, name, email):
+                if k:
+                    self.alias.setdefault(k.strip().lower(), username)
+            if name:
+                self.names[username] = name
  
     def resolve(self, username=None, name=None, email=None) -> str:
-        for k in (username, email, name):
-            if k and k.strip().lower() in self.alias:
-                return self.alias[k.strip().lower()]
+        with self._lock:
+            for k in (username, email, name):
+                if k and k.strip().lower() in self.alias:
+                    return self.alias[k.strip().lower()]
         if email and email.endswith("users.noreply.gitlab.com"):
             m = re.match(r"(?:\d+-)?(.+)@users\.noreply", email)
             if m:
@@ -244,26 +221,96 @@ class IdentityResolver:
         return username or (email or name or "unknown").lower()
  
  
+_MR_GRAPHQL_QUERY = """
+query($fullPath: ID!, $since: Time, $after: String) {
+  project(fullPath: $fullPath) {
+    mergeRequests(state: merged, updatedAfter: $since, first: 50, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        iid
+        mergedAt
+        updatedAt
+        labels { nodes { title } }
+        author { username name }
+        approvedBy { nodes { username name } }
+        notes(first: 100) {
+          nodes {
+            system
+            body
+            createdAt
+            author { username name }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
 class Collector:
     def __init__(self, gl: GitLabClient, since_days: int, deep: bool,
-                 max_items: int, resolver: IdentityResolver, verbose: bool = True):
+                 max_items: int, resolver: IdentityResolver, verbose: bool = True,
+                 seed_cache: dict | None = None):
         self.gl, self.deep, self.max_items, self.ids = gl, deep, max_items, resolver
-        self.since = (datetime.now(timezone.utc) - timedelta(days=since_days)).isoformat()
+        self.since_dt = datetime.now(timezone.utc) - timedelta(days=since_days)
+        self.since = self.since_dt.isoformat()
         self.verbose = verbose
+        self._lock = threading.Lock()
         self.out: list[Contribution] = []
         self.projects: dict[str, dict] = {}
         self._commit_idents: list[tuple[Contribution, str, str]] = []
+        self._seen_keys: set[tuple[str, str, str, str]] = set()
+        self._project_watermarks: dict[str, str] = {}
+
+        if seed_cache:
+            self._load_seed_cache(seed_cache)
  
+    def _load_seed_cache(self, seed: dict) -> None:
+        cutoff = self.since
+        latest_by_proj: dict[str, str] = {}
+        for raw_c in seed.get("contributions") or []:
+            kind = raw_c.get("kind", "")
+            if kind in ("codeowner", "codeowner_group"):
+                continue  # always refresh current CODEOWNERS
+            ts = str(raw_c.get("timestamp", ""))
+            if ts < cutoff:
+                continue
+            proj = str(raw_c.get("project", ""))
+            person = str(raw_c.get("person", ""))
+            ref = str(raw_c.get("ref", ""))
+            key = (proj, kind, person, ref)
+            if key in self._seen_keys:
+                continue
+            self._seen_keys.add(key)
+            self.out.append(Contribution(**raw_c))
+            if ts > latest_by_proj.get(proj, ""):
+                latest_by_proj[proj] = ts
+
+        for proj, max_ts in latest_by_proj.items():
+            try:
+                dt = datetime.fromisoformat(max_ts.replace("Z", "+00:00"))
+                wm = max(dt - timedelta(days=2), self.since_dt).isoformat()
+                self._project_watermarks[proj] = wm
+            except ValueError:
+                pass
+
     def log(self, msg):
         if self.verbose:
-            print(msg, file=sys.stderr)
+            with self._lock:
+                print(msg, file=sys.stderr, flush=True)
  
     def add(self, **kw):
         if BOT_PATTERNS.search(kw["person"]) or BOT_PATTERNS.search(kw.get("display_name", "")):
             return None
-        c = Contribution(**kw)
-        self.out.append(c)
-        return c
+        key = (kw["project"], kw["kind"], kw["person"], kw.get("ref", ""))
+        with self._lock:
+            if key in self._seen_keys and kw["kind"] != "mr_comment":
+                return None
+            self._seen_keys.add(key)
+            c = Contribution(**kw)
+            self.out.append(c)
+            return c
  
     # -- project discovery --
     def list_projects(self, group: str | None, projects: list[str]) -> list[dict]:
@@ -287,21 +334,82 @@ class Collector:
     # -- signals --
     def collect_project(self, proj: dict):
         pid, path = proj["id"], proj["path_with_namespace"]
-        self.log(f"→ {path}")
+        eff_since = self._project_watermarks.get(path, self.since)
+        self.log(f"→ {path}" + (" (incremental)" if path in self._project_watermarks else ""))
         langs = self.gl.get(f"/projects/{pid}/languages") or {}
         base_topics = {t.lower() for t in (proj.get("topics") or proj.get("tag_list") or [])}
         base_topics |= {l.lower() for l, pct in langs.items() if pct >= 10}
-        self.projects[path] = {"id": pid, "name": proj.get("name"), "web_url": proj.get("web_url"),
-                               "languages": langs, "topics": sorted(base_topics)}
+        with self._lock:
+            self.projects[path] = {"id": pid, "name": proj.get("name"), "web_url": proj.get("web_url"),
+                                   "languages": langs, "topics": sorted(base_topics)}
         self.learn_members(pid)
-        self._mrs(pid, path, base_topics)
-        self._commits(pid, path, base_topics)
-        self._issues(pid, path, base_topics)
+        self._mrs(pid, path, base_topics, eff_since)
+        self._commits(pid, path, base_topics, eff_since)
+        self._issues(pid, path, base_topics, eff_since)
         self._codeowners(pid, path, proj.get("default_branch") or "main")
  
-    def _mrs(self, pid, path, base_topics):
+    def _mrs(self, pid, path, base_topics, since_iso: str | None = None):
+        eff_since = since_iso or self.since
+        try:
+            self._mrs_graphql(pid, path, base_topics, eff_since)
+            return
+        except Exception:
+            self._mrs_rest(pid, path, base_topics, eff_since)
+
+    def _mrs_graphql(self, pid, path, base_topics, eff_since: str):
+        after = None
+        fetched = 0
+        while fetched < self.max_items:
+            data = self.gl.graphql(_MR_GRAPHQL_QUERY, {"fullPath": path, "since": eff_since, "after": after})
+            mr_conn = ((data.get("project") or {}).get("mergeRequests")) or {}
+            nodes = mr_conn.get("nodes") or []
+            if not nodes:
+                break
+            for mr in nodes:
+                fetched += 1
+                author = mr.get("author") or {}
+                a_user = author.get("username")
+                if not a_user:
+                    continue
+                self.ids.learn(a_user, author.get("name"))
+                lbl_nodes = (mr.get("labels") or {}).get("nodes") or []
+                topics = set(base_topics) | {str(l.get("title", "")).lower() for l in lbl_nodes if l.get("title")}
+                iid = mr["iid"]
+                if self.deep:
+                    diffs = self.gl.get(f"/projects/{pid}/merge_requests/{iid}/diffs", {"per_page": 100}) or []
+                    topics |= topics_from_paths(d.get("new_path") or d.get("old_path") for d in diffs if d.get("new_path") or d.get("old_path"))
+                ts = mr.get("mergedAt") or mr.get("updatedAt")
+                self.add(person=a_user, display_name=author.get("name", ""),
+                         project=path, kind="mr_merged", timestamp=ts,
+                         topics=sorted(topics), ref=f"!{iid}")
+                for u in ((mr.get("approvedBy") or {}).get("nodes") or []):
+                    u_name = u.get("username")
+                    if u_name and u_name != a_user:
+                        self.ids.learn(u_name, u.get("name"))
+                        self.add(person=u_name, display_name=u.get("name", ""), project=path,
+                                 kind="mr_review", timestamp=ts, topics=sorted(topics), ref=f"!{iid}")
+                per_reviewer: dict[str, int] = defaultdict(int)
+                for n in ((mr.get("notes") or {}).get("nodes") or []):
+                    u = n.get("author") or {}
+                    u_name = u.get("username")
+                    if n.get("system") or not u_name or u_name == a_user:
+                        continue
+                    if len((n.get("body") or "").strip()) < 15 or per_reviewer[u_name] >= 5:
+                        continue
+                    per_reviewer[u_name] += 1
+                    self.add(person=u_name, display_name=u.get("name", ""), project=path,
+                             kind="mr_comment", timestamp=n["createdAt"], topics=sorted(topics),
+                             ref=f"!{iid}")
+                if fetched >= self.max_items:
+                    break
+            pinfo = mr_conn.get("pageInfo") or {}
+            if not pinfo.get("hasNextPage"):
+                break
+            after = pinfo.get("endCursor")
+
+    def _mrs_rest(self, pid, path, base_topics, eff_since: str):
         mrs = self.gl.paginate(f"/projects/{pid}/merge_requests",
-                               {"state": "merged", "updated_after": self.since,
+                               {"state": "merged", "updated_after": eff_since,
                                 "order_by": "updated_at"}, limit=self.max_items)
         for mr in mrs:
             author = mr["author"]
@@ -337,9 +445,10 @@ class Collector:
                          kind="mr_comment", timestamp=n["created_at"], topics=sorted(topics),
                          ref=f"!{mr['iid']}")
  
-    def _commits(self, pid, path, base_topics):
+    def _commits(self, pid, path, base_topics, since_iso: str | None = None):
+        eff_since = since_iso or self.since
         commits = self.gl.paginate(f"/projects/{pid}/repository/commits",
-                                   {"since": self.since, "with_stats": "true", "all": "false"},
+                                   {"since": eff_since, "with_stats": "true", "all": "false"},
                                    limit=self.max_items)
         for c in commits:
             if len(c.get("parent_ids") or []) > 1:  # skip merge commits
@@ -356,11 +465,13 @@ class Collector:
                            kind="commit", timestamp=c.get("authored_date") or c["created_at"],
                            weight_units=lines, topics=sorted(topics), ref=c["short_id"])
             if obj:
-                self._commit_idents.append((obj, c.get("author_name"), c.get("author_email")))
+                with self._lock:
+                    self._commit_idents.append((obj, c.get("author_name"), c.get("author_email")))
  
-    def _issues(self, pid, path, base_topics):
+    def _issues(self, pid, path, base_topics, since_iso: str | None = None):
+        eff_since = since_iso or self.since
         issues = self.gl.paginate(f"/projects/{pid}/issues",
-                                  {"state": "closed", "updated_after": self.since}, limit=self.max_items)
+                                  {"state": "closed", "updated_after": eff_since}, limit=self.max_items)
         for i in issues:
             topics = sorted(set(base_topics) | {l.lower() for l in i.get("labels", [])})
             for u in i.get("assignees") or []:
@@ -374,19 +485,31 @@ class Collector:
             raw = self.gl.get_raw(f"/projects/{pid}/repository/files/{quote(loc, safe='')}/raw", {"ref": ref})
             if not raw:
                 continue
+            by_user: dict[str, set[str]] = defaultdict(set)
+            by_group: dict[str, set[str]] = defaultdict(set)
             for line in raw.splitlines():
                 line = line.split("#", 1)[0].strip()
                 if not line or line.startswith("["):
                     continue
                 pattern, *owners = line.split()
+                rule_topics = topics_from_paths([pattern.lstrip("/") + "/x"]) | {f"owns:{pattern}"}
                 for o in owners:
-                    if o.startswith("@") and "/" not in o:  # users only; groups skipped
-                        uname = o[1:]
-                        self.add(person=uname, display_name=self.ids.names.get(uname, ""),
-                                 project=path, kind="codeowner",
-                                 timestamp=datetime.now(timezone.utc).isoformat(),
-                                 topics=sorted(topics_from_paths([pattern.lstrip("/") + "/x"])
-                                               | {f"owns:{pattern}"}), ref=loc)
+                    if not o.startswith("@"):
+                        continue
+                    ident = o[1:]
+                    if "/" in ident:
+                        by_group[ident] |= rule_topics
+                    else:
+                        by_user[ident] |= rule_topics
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for uname, u_topics in by_user.items():
+                self.add(person=uname, display_name=self.ids.names.get(uname, ""),
+                         project=path, kind="codeowner", timestamp=now_iso,
+                         topics=sorted(u_topics), ref=loc)
+            for gname, g_topics in by_group.items():
+                self.add(person=gname, display_name=gname,
+                         project=path, kind="codeowner_group", timestamp=now_iso,
+                         topics=sorted(g_topics), ref=loc)
             return
  
     def finalize(self):
@@ -659,20 +782,40 @@ def cmd_collect(a):
     url, token = a.url or os.getenv("GITLAB_URL"), a.token or os.getenv("GITLAB_TOKEN")
     if not url or not token:
         sys.exit("Set GITLAB_URL and GITLAB_TOKEN (or pass --url/--token).")
+    seed_data = None
+    if getattr(a, "seed_cache", None) and Path(a.seed_cache).exists():
+        try:
+            seed_data = json.loads(Path(a.seed_cache).read_text())
+            print(f"Loaded incremental seed cache from {a.seed_cache}", file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"Warning: could not load seed cache {a.seed_cache}: {exc}", file=sys.stderr, flush=True)
     gl = GitLabClient(url, token, verify=os.getenv("REQUESTS_CA_BUNDLE", True))
-    col = Collector(gl, a.since_days, a.deep, a.max_items, IdentityResolver(a.aliases))
+    col = Collector(gl, a.since_days, a.deep, a.max_items, IdentityResolver(a.aliases), seed_cache=seed_data)
     projects = col.list_projects(a.group, [p for p in (a.projects or "").split(",") if p])
     if not projects:
         sys.exit("No projects found - check --group/--projects and token permissions.")
-    for proj in projects:
-        try:
-            col.collect_project(proj)
-        except Exception as e:  # keep going on per-project failures
-            print(f"  ! {proj.get('path_with_namespace')}: {e}", file=sys.stderr)
+
+    workers = max(1, int(getattr(a, "workers", 8)))
+    if workers == 1:
+        for proj in projects:
+            try:
+                col.collect_project(proj)
+            except Exception as e:
+                print(f"  ! {proj.get('path_with_namespace')}: {e}", file=sys.stderr, flush=True)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(col.collect_project, proj): proj for proj in projects}
+            for fut in as_completed(futs):
+                proj = futs[fut]
+                try:
+                    fut.result()
+                except Exception as e:
+                    print(f"  ! {proj.get('path_with_namespace')}: {e}", file=sys.stderr, flush=True)
+
     data = col.finalize()
     Path(a.cache).write_text(json.dumps(data, indent=1))
     print(f"Collected {len(data['contributions'])} signals from {len(projects)} projects → {a.cache}",
-          file=sys.stderr)
+          file=sys.stderr, flush=True)
  
  
 def make_scorer(a, data):
@@ -737,6 +880,8 @@ def build_parser():
     c.add_argument("--since-days", type=int, default=365)
     c.add_argument("--max-items", type=int, default=2000, help="per project, per signal type")
     c.add_argument("--deep", action="store_true", help="fetch file paths per commit/MR (slower, richer topics)")
+    c.add_argument("--workers", type=int, default=8, help="concurrent project collection workers")
+    c.add_argument("--seed-cache", help="prior sme_cache.json for fast incremental delta collection")
     c.add_argument("--aliases", help="JSON identity alias file")
     c.add_argument("--cache", default="sme_cache.json")
     c.set_defaults(func=cmd_collect)

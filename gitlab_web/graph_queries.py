@@ -228,3 +228,134 @@ def dependency_summary(nodes: pd.DataFrame, edges: pd.DataFrame, threshold: floa
     df["person"] = df.index.map(lab)
     df["total"] = df.projects + df.iam_repos
     return df.sort_values("total", ascending=False).reset_index(drop=True)[["person", "projects", "iam_repos", "total"]]
+
+
+def review_matrix(
+    nodes: pd.DataFrame,
+    edges: pd.DataFrame,
+    top_n: int = 14,
+    named: bool = True,
+) -> pd.DataFrame:
+    """Return a Reviewer (rows) x Author (columns) approval count matrix for top participants."""
+    lab = labels(nodes)
+    human = set(nodes[nodes.type == HUMAN].node_id)
+    ap = edges[(edges.type == "APPROVED") & edges.src.isin(human) & edges.dst.isin(human)].copy()
+    if ap.empty:
+        return pd.DataFrame()
+
+    top_rev = ap.groupby("src")["weight"].sum().nlargest(top_n).index.tolist()
+    top_aut = ap.groupby("dst")["weight"].sum().nlargest(top_n).index.tolist()
+    sub = ap[ap.src.isin(top_rev) & ap.dst.isin(top_aut)]
+    piv = sub.pivot_table(index="src", columns="dst", values="weight", aggfunc="sum", fill_value=0.0)
+    piv = piv.reindex(index=top_rev, columns=top_aut, fill_value=0.0)
+
+    if named:
+        piv.index = [lab.get(i, i) for i in piv.index]
+        piv.columns = [lab.get(j, j) for j in piv.columns]
+    else:
+        anon_map: dict[str, str] = {}
+        for idx, pid in enumerate(dict.fromkeys(top_rev + top_aut), 1):
+            anon_map[pid] = f"Engineer #{idx}"
+        piv.index = [anon_map[i] for i in piv.index]
+        piv.columns = [anon_map[j] for j in piv.columns]
+    return piv
+
+
+def interactive_subgraph(
+    nodes: pd.DataFrame,
+    edges: pd.DataFrame,
+    center: str | None = None,
+    hops: int = 1,
+    min_weight: float = 2.0,
+    max_nodes: int = 65,
+    hide_people: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute spring-layout coordinates & edge records for interactive Plotly network visualization."""
+    kind_map = dict(zip(nodes.node_id, nodes.type))
+    lab_map = labels(nodes)
+
+    valid_edges = edges[~edges.src.map(kind_map).isin(["bot", "outside"]) & ~edges.dst.map(kind_map).isin(["bot", "outside"])].copy()
+    if center and center in set(nodes.node_id):
+        frontier = {center}
+        visited = {center}
+        collected_idx = []
+        for _ in range(max(1, hops)):
+            sub_e = valid_edges[valid_edges.src.isin(frontier) | valid_edges.dst.isin(frontier)]
+            sub_e = sub_e.sort_values("weight", ascending=False).head(max_nodes)
+            collected_idx.extend(sub_e.index.tolist())
+            neighbors = (set(sub_e.src) | set(sub_e.dst)) - visited
+            visited |= neighbors
+            frontier = neighbors
+            if len(visited) >= max_nodes:
+                break
+        e_sub = valid_edges.loc[sorted(set(collected_idx))].copy()
+    else:
+        e_sub = valid_edges[(valid_edges.type != "HAS_TOPIC") & (valid_edges.weight >= min_weight)].sort_values("weight", ascending=False).head(max_nodes * 2).copy()
+
+    if e_sub.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    G = nx.Graph()
+    for r in e_sub.itertuples():
+        if G.has_edge(r.src, r.dst):
+            G[r.src][r.dst]["weight"] += float(r.weight)
+            G[r.src][r.dst]["types"].add(r.type)
+        else:
+            G.add_edge(r.src, r.dst, weight=float(r.weight), types={r.type})
+
+    if len(G.nodes) > max_nodes:
+        keep = [center] if center and center in G else []
+        deg_sorted = sorted(G.degree(weight="weight"), key=lambda kv: kv[1], reverse=True)
+        for n_id, _ in deg_sorted:
+            if n_id not in keep:
+                keep.append(n_id)
+            if len(keep) >= max_nodes:
+                break
+        G = G.subgraph(keep).copy()
+
+    pos = nx.spring_layout(G, k=0.85 / max(len(G.nodes) ** 0.5, 1.0), iterations=60, seed=42)
+    person_idx = 0
+    anon_people: dict[str, str] = {}
+
+    def _display(nid: str) -> str:
+        nonlocal person_idx
+        if hide_people and kind_map.get(nid) == "person":
+            if nid not in anon_people:
+                person_idx += 1
+                anon_people[nid] = f"Person #{person_idx}"
+            return anon_people[nid]
+        return lab_map.get(nid, nid)
+
+    node_rows = []
+    for nid in G.nodes:
+        ntype = kind_map.get(nid, "other")
+        x, y = pos[nid]
+        deg = G.degree(nid)
+        w_deg = G.degree(nid, weight="weight")
+        node_rows.append({
+            "node_id": nid,
+            "type": ntype,
+            "label": _display(nid),
+            "color": _COLOR.get(ntype, "#64748b"),
+            "x": float(x),
+            "y": float(y),
+            "degree": int(deg),
+            "weighted_degree": float(w_deg),
+            "is_center": nid == center,
+        })
+
+    edge_rows = []
+    for u, v, d in G.edges(data=True):
+        x0, y0 = pos[u]
+        x1, y1 = pos[v]
+        edge_rows.append({
+            "src": _display(u),
+            "dst": _display(v),
+            "relation": "/".join(sorted(d["types"])),
+            "weight": float(d["weight"]),
+            "x0": float(x0),
+            "y0": float(y0),
+            "x1": float(x1),
+            "y1": float(y1),
+        })
+    return pd.DataFrame(node_rows), pd.DataFrame(edge_rows)
